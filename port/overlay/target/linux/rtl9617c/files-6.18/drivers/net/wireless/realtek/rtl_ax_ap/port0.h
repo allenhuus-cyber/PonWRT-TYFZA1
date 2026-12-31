@@ -116,6 +116,10 @@ static inline int rtl_ax_port0_start(const struct rtl_ax_io *io,
 	rtl_ax_port0_field(io, 0xc414, 0xffff, interval);
 	rtl_ax_port0_field(io, 0xc6a0, 0x3f, 0);
 	rtl_ax_update16(io, 0xc412, 0xff00, 1U << 8);
+	/* Vendor mac_port_init clears the additional MBID enable bits and
+	 * programs the maximum MBID index before releasing any BSS. The
+	 * original single-BSS driver left this at firmware default. */
+	rtl_ax_port0_field(io, 0xc568, 0x000ffffe, 7U << 16);
 	for (i = 0; i <= 7; i++) {
 		/* Actual AP role allocation sets hiq_win50@13af24..13af28;
 		 * port_init copies it into each port0 MBID's transmission window. */

@@ -34,6 +34,7 @@ PON 光口 · 双频 Wi-Fi 6 · 双 PE 硬件加速 · 单镜像双机型兼容
 
 - **PON 与 IPTV**：支持 EPON（未测试）、10G-EPON、XG-PON 与 XGS-PON 线路认证，内置多组播通道与 IGMP 侦听管理。
 - **双频 Wi-Fi 6（HE160）**：5 GHz（RTL8852C）支持 160 MHz 频宽，2.4 GHz（RTL8192XB）支持 Wi-Fi 6，提供 AP、Client（STA）、Monitor 与 802.11s Mesh 模式。
+- **同频多 SSID（mbssid）**：本仓库固件已集成 `TYFZA1-mbssid-driver` 多 BSS 驱动，每个 radio 支持最多 8 个 BSS（1 主 + 7 扩展），详见 [同频多 SSID 驱动集成说明](docs/mbssid-driver.md)。
 - **全链路硬件加速**：基于 RTL9617C 双 Taroko PE 核心与 NI/FE/QM 硬件转发引擎，实现有线与无线流量双向硬件卸载，并在 LuCI 实时展示加速状态与硬件流表计数。
 - **原生 OpenWrt 生态**：集成 LuCI 管理界面与 Argon 主题，内置 MACVLAN 与 SFTP 服务端，接入官方 APK 软件源并支持标准 `sysupgrade` 升级。
 - **原厂数据保留与扩容**：自动读取本机身份、光学校准与射频校准；首次从原厂系统迁移时自动备份原厂数据，并释放多余系统分区扩展可写空间。
@@ -143,6 +144,7 @@ sysupgrade -n /tmp/sysupgrade.bin
 - **2.4 GHz 兼容性**：项目出厂配置默认使用 `HT20`，优先保证旧手机和物联网设备能发现 SSID。需要 Wi-Fi 6 或 40 MHz 时，可在无线设置中手动选择 `HE20` 或 `HE40`。
 - **网口与 MAC**：`lan1`–`lan4` 与机身 LAN1–LAN4 一一对应（2.5G 版蓝口为 `lan1`），PON 业务接口为 `pon0`。业务 MAC 默认读取自原厂 `ELAN_MAC_ADDR`，可在网络接口中自定义；**「ONU → 线路与认证」** 中的 ONU MAC 用于 EPON 注册与 OAM。
 - **无线工作模式**：支持 AP、Client（STA）、Monitor 和 802.11s Mesh（每个射频支持运行一个主接口）。可使用单频段 STA 连接上级 Wi-Fi、另一频段开启 AP 组成无线中继。STA 支持 CCMP 及 PE/NI/FE 硬件加速（详见 [STA 实现记录](docs/sta-hardware-offload.md)）；Mesh 由 mac80211 转发并采用 SAE 软件加密。
+- **同频多 SSID 配置**：为同一 radio 添加扩展 AP 时，设备选同一 radio、模式选接入点、网络选 `lan`（或已建接口），填写本机自己的 SSID、密码和一个本机独有的本地管理单播 MAC；同一 radio 下所有 BSS 共用信道与频宽。保守使用建议先选 WPA2-PSK / CCMP、`ieee80211w=0`，不要复制其他设备的无线配置。
 - **5 GHz 频宽**：中国区使用 149、153、157、161 信道时最高选 80 MHz，165 信道选 20 MHz。旧配置超出这些频宽时，AP 自动降低频宽，保留主信道和原配置。
 
 ### USB 硬盘与局域网共享

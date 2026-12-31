@@ -1,3 +1,18 @@
+## v0.9.5-mbssid-beta
+
+基于 `v0.9.5-beta`，集成 `TYFZA1-mbssid-driver` 同频多 SSID（mbssid）无线驱动补丁，随固件一同编译。
+
+### 同频多 SSID
+
+- `rtl_ax_ap` 无线驱动支持每个 radio 最多 8 个 BSS（1 个主 BSS + 7 个扩展 BSS），2.4 GHz 与 5 GHz 合计最多 16 个 SSID。
+- 在 LuCI **网络 → 无线** 中即可为同一 radio 添加扩展 AP，无需单独安装驱动模块。
+- 已由驱动项目验证 WPA2-PSK / CCMP、WPA3-SAE、PMF 及 WPA2/WPA3 混合；建议先从 WPA2-PSK / CCMP、`ieee80211w=0` 开始使用。
+
+### 说明
+
+- 本版本只包含 `v0.9.5-beta` 固件代码与该驱动改动，其余功能与 `v0.9.5-beta` 相同。
+- 驱动来源、适用范围与使用注意事项见 [同频多 SSID 驱动集成说明](docs/mbssid-driver.md)。
+
 ## v0.9.5-beta
 
 ### 2.4 GHz Wi-Fi

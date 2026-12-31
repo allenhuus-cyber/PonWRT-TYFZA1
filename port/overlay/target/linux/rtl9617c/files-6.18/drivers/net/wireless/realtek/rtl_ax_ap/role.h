@@ -169,8 +169,9 @@ static inline void rtl_ax_client_cam(u8 out[60], unsigned int macid,
 	memcpy(out + 54, bssid, ETH_ALEN);
 }
 
-static inline void rtl_ax_peer_cam(unsigned char out[60], unsigned int macid,
-	const u8 *self, const u8 *peer, unsigned int aid, bool valid)
+static inline void rtl_ax_peer_cam_bss(unsigned char out[60], unsigned int macid,
+	const u8 *self, const u8 *peer, unsigned int aid, bool valid,
+	unsigned int bssid_idx)
 {
 	unsigned int i, self_hash = 0, peer_hash = 0;
 
@@ -181,13 +182,20 @@ static inline void rtl_ax_peer_cam(unsigned char out[60], unsigned int macid,
 	memset(out, 0, 60);
 	rtl_ax_store32(out + 4, macid | 32U << 16);
 	rtl_ax_store32(out + 8, (valid ? 7 : 6) | self_hash << 16 | peer_hash << 24);
+	rtl_ax_store32(out + 12, bssid_idx & 0x3f);
 	memcpy(out + 16, self, 6);
 	memcpy(out + 22, peer, 6);
 	rtl_ax_store32(out + 32, macid);
 	rtl_ax_store32(out + 36, aid & 0xfff);
-	rtl_ax_store32(out + 48, 8U << 16);
+	rtl_ax_store32(out + 48, (bssid_idx & 0xff) | 8U << 16);
 	out[52] = 0xfd;
 	memcpy(out + 54, self, 6);
+}
+
+static inline void rtl_ax_peer_cam(unsigned char out[60], unsigned int macid,
+	const u8 *self, const u8 *peer, unsigned int aid, bool valid)
+{
+	rtl_ax_peer_cam_bss(out, macid, self, peer, aid, valid, 0);
 }
 
 static inline void rtl_ax_role_unpause(unsigned char out[32], unsigned int macid)
@@ -213,8 +221,9 @@ static inline void rtl_ax_role_join(unsigned char out[4], unsigned int macid,
 	rtl_ax_store32(out, macid | (mesh ? 0x5b040100 : 0x4b040100) | bandwidth << 14);
 }
 
-static inline void rtl_ax_role_cam(unsigned char out[60], unsigned int macid,
-				   const unsigned char address[6])
+static inline void rtl_ax_role_cam_bss(unsigned char out[60], unsigned int macid,
+				       const unsigned char address[6],
+				       unsigned int addr_idx, unsigned int bssid_idx)
 {
 	unsigned int hash = 0, i;
 
@@ -223,16 +232,23 @@ static inline void rtl_ax_role_cam(unsigned char out[60], unsigned int macid,
 	memset(out, 0, 60);
 	/* role_info_init/get_addr_cam_size: 32-byte address CAM, index0;
 	 * valid1, network AP3, band0, full six-byte SMA/TMA hash. */
-	rtl_ax_store32(out + 4, 32U << 16);
+	rtl_ax_store32(out + 4, (addr_idx & 0xff) | 32U << 16);
 	rtl_ax_store32(out + 8, 7 | hash << 16 | hash << 24);
+	rtl_ax_store32(out + 12, bssid_idx & 0x3f);
 	memcpy(out + 16, address, 6);
 	memcpy(out + 22, address, 6);
 	rtl_ax_store32(out + 32, macid);
 	/* BSSID CAM index0, length8, valid1, band0, address mask3f,
 	 * BSS color0 and same BSSID as the self-station MAC. */
-	rtl_ax_store32(out + 48, 8U << 16);
+	rtl_ax_store32(out + 48, (bssid_idx & 0xff) | 8U << 16);
 	out[52] = 0xfd;
 	memcpy(out + 54, address, 6);
+}
+
+static inline void rtl_ax_role_cam(unsigned char out[60], unsigned int macid,
+				   const unsigned char address[6])
+{
+	rtl_ax_role_cam_bss(out, macid, address, 0, 0);
 }
 
 #endif

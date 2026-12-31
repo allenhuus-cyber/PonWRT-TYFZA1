@@ -192,6 +192,10 @@ static void rtl_ax_monitor_stop(struct ieee80211_hw *hw, bool suspend)
 	/* tasklet_kill may have suppressed a running callback's rerun. */
 	atomic_set(&radio->txq_schedule, 0);
 	radio->tx_tail_deadline = 0;
+	for (ret = 1; ret < RTL_AX_MAX_BSS; ret++) {
+		radio->ext_bss[ret].started = false;
+		radio->ext_bss[ret].beacon_enabled = false;
+	}
 	rtl_ax_update32(&radio->io, 0xc400, BIT(12), 0);
 	radio->beacon_enabled = false;
 	ret = rtl_ax_tx_pause(radio->tx);
@@ -266,6 +270,36 @@ static int rtl_ax_monitor_add_interface(struct ieee80211_hw *hw, struct ieee8021
 	if (vif->type != NL80211_IFTYPE_AP && vif->type != NL80211_IFTYPE_STATION &&
 	    vif->type != NL80211_IFTYPE_MESH_POINT)
 		return -EOPNOTSUPP;
+	if (vif->type == NL80211_IFTYPE_AP && radio->ap_vif && !radio->sta_vif) {
+		struct rtl_ax_ext_bss *bss = NULL;
+		unsigned int mbid;
+
+		if (radio->ap_vif->type != NL80211_IFTYPE_AP)
+			return -EBUSY;
+		for (mbid = 1; mbid < RTL_AX_MAX_BSS; mbid++)
+			if (!radio->ext_bss[mbid].vif &&
+			    !radio->ext_bss[mbid].role_stage &&
+			    !radio->ext_bss[mbid].mbid) {
+				bss = &radio->ext_bss[mbid];
+				break;
+			}
+		if (!bss)
+			return -ENOSPC;
+		memset(bss, 0, sizeof(*bss));
+		bss->vif = vif;
+		bss->mbid = mbid;
+		bss->macid = RTL_AX_BSS_MACID_BASE + mbid;
+		/* NI offload is single-vif. Stop it before the second BSS starts. */
+		if (radio->monitor_started) {
+			int ret = rtl_ax_tx_ni_route(radio->tx, NULL, 0);
+
+			if (ret) {
+				radio->offload_retry = true;
+				wiphy_delayed_work_queue(hw->wiphy, &radio->cleanup_work, HZ);
+			}
+		}
+		return 0;
+	}
 	if (radio->ap_vif || radio->sta_vif)
 		return -EBUSY;
 	/* .stop cancels deferred cleanup after a failed .add_interface. RX is
@@ -300,6 +334,7 @@ static int rtl_ax_ap_template(struct ieee80211_hw *hw, struct ieee80211_vif *vif
 	struct ieee80211_mutable_offsets offsets = {};
 	struct sk_buff *skb;
 	unsigned int rate = radio->chip == RTL_AX_8852C ? 4 : 0;
+	struct rtl_ax_ext_bss *bss = rtl_ax_extra_by_vif(radio, vif);
 	int ret;
 
 	skb = ieee80211_beacon_get_template(hw, vif, &offsets, conf->link_id);
@@ -307,7 +342,11 @@ static int rtl_ax_ap_template(struct ieee80211_hw *hw, struct ieee80211_vif *vif
 		return -ENOMEM;
 	if (conf->basic_rates)
 		rate = radio->rates[__ffs(conf->basic_rates)].hw_value;
-	ret = rtl_ax_beacon_update(radio, skb->data, skb->len, offsets.tim_offset, rate);
+	if (bss)
+		ret = rtl_ax_beacon_update_bss(radio, skb->data, skb->len,
+			offsets.tim_offset, rate, bss->mbid, bss->macid);
+	else
+		ret = rtl_ax_beacon_update(radio, skb->data, skb->len, offsets.tim_offset, rate);
 	dev_kfree_skb(skb);
 	return ret;
 }
@@ -365,12 +404,53 @@ static int rtl_ax_ap_start(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	struct ieee80211_bss_conf *conf)
 {
 	struct rtl_ax_ap *radio = rtl_ax_monitor_radio(hw);
+	struct rtl_ax_ext_bss *bss = rtl_ax_extra_by_vif(radio, vif);
 	unsigned long flags;
 	int ret;
 
 	if (radio->radar_required &&
 	    (radio->dfs.error || !radio->dfs.enabled || radio->dfs.detected))
 		return radio->dfs.error ? radio->dfs.error : -EBUSY;
+	if (bss) {
+		if (!READ_ONCE(radio->ap_started) || !radio->port0.ready)
+			return -ENETDOWN;
+		ret = rtl_ax_extra_role_prepare(radio, bss, vif->addr,
+			conf->beacon_int, conf->dtim_period);
+		if (!ret)
+			ret = rtl_ax_ap_template(hw, vif, conf);
+		if (ret) {
+			bss->role_result = ret;
+			bss->started = false;
+			bss->beacon_enabled = false;
+			rtl_ax_mbid_apply(radio, bss->mbid, false);
+			return ret;
+		}
+		spin_lock_irqsave(&radio->command_lock, flags);
+		if (radio->radar_required && radio->dfs.detected) {
+			ret = -EBUSY;
+		} else {
+			bss->started = true;
+			bss->beacon_enabled = true;
+		}
+		spin_unlock_irqrestore(&radio->command_lock, flags);
+		if (ret) {
+			bss->started = false;
+			bss->beacon_enabled = false;
+			rtl_ax_mbid_apply(radio, bss->mbid, false);
+		} else {
+			ret = rtl_ax_mbid_apply(radio, bss->mbid, true);
+			if (ret) {
+				bss->started = false;
+				bss->beacon_enabled = false;
+				rtl_ax_mbid_apply(radio, bss->mbid, false);
+			} else {
+				dev_info(&radio->pdev->dev, "extra AP BSS mbid=%u macid=%u started\n",
+					 bss->mbid, bss->macid);
+			}
+		}
+		bss->role_result = ret;
+		return ret;
+	}
 	ret = rtl_ax_self_role_prepare(radio, vif->addr, conf->beacon_int, conf->dtim_period);
 	if (!ret && radio->security_roles[0].valid) {
 		u8 dctl[68];
@@ -417,6 +497,15 @@ static void rtl_ax_offload_work(struct wiphy *wiphy, struct wiphy_work *work)
 	radio->offload_retry = false;
 	if (!READ_ONCE(radio->monitor_started) || radio->scanning ||
 	    (!radio->ap_started && !radio->sta_associated)) return;
+	if (rtl_ax_has_extra_bss(radio)) {
+		/* Native multi-BSS uses the normal mac80211 TX path. */
+		radio->scan_offload_result = rtl_ax_tx_ni_route(radio->tx, NULL, 0);
+		if (radio->scan_offload_result) {
+			radio->offload_retry = true;
+			wiphy_delayed_work_queue(wiphy, &radio->cleanup_work, HZ);
+		}
+		return;
+	}
 	if (vif->type == NL80211_IFTYPE_MESH_POINT) return;
 	if (radio->sta_vif && (radio->sta_4addr || ieee80211_vif_to_wdev(vif)->use_4addr)) return;
 	if (radio->scan_offload_result) {
@@ -498,12 +587,27 @@ static void rtl_ax_sta_set_4addr(struct ieee80211_hw *hw, struct ieee80211_vif *
 static void rtl_ax_tim_work(struct wiphy *wiphy, struct wiphy_work *work)
 {
 	struct rtl_ax_ap *radio = container_of(work, struct rtl_ax_ap, beacon_work);
+	unsigned int i;
 
 	if (!radio->ap_started)
 		return;
 	radio->ap_result = rtl_ax_ap_template(radio->hw, radio->ap_vif, &radio->ap_vif->bss_conf);
 	if (!radio->ap_result)
 		radio->tim_updates++;
+	for (i = 1; i < RTL_AX_MAX_BSS; i++) {
+		struct rtl_ax_ext_bss *bss = &radio->ext_bss[i];
+		int ret;
+
+		if (!bss->vif || !bss->started)
+			continue;
+		ret = rtl_ax_ap_template(radio->hw, bss->vif, &bss->vif->bss_conf);
+		bss->role_result = ret;
+		if (!ret)
+			radio->tim_updates++;
+		else
+			dev_err(&radio->pdev->dev, "extra BSS mbid=%u TIM update failed: %d\n",
+				bss->mbid, ret);
+	}
 }
 
 static int rtl_ax_set_tim(struct ieee80211_hw *hw, struct ieee80211_sta *sta, bool set)
@@ -519,8 +623,17 @@ static void rtl_ax_ap_stop(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	struct ieee80211_bss_conf *conf)
 {
 	struct rtl_ax_ap *radio = rtl_ax_monitor_radio(hw);
+	struct rtl_ax_ext_bss *bss = rtl_ax_extra_by_vif(radio, vif);
 	unsigned long flags;
 
+	if (bss) {
+		spin_lock_irqsave(&radio->command_lock, flags);
+		bss->started = false;
+		bss->beacon_enabled = false;
+		spin_unlock_irqrestore(&radio->command_lock, flags);
+		rtl_ax_mbid_apply(radio, bss->mbid, false);
+		return;
+	}
 	spin_lock_irqsave(&radio->command_lock, flags);
 	rtl_ax_update32(&radio->io, 0xc400, BIT(12), 0);
 	radio->beacon_enabled = false;
@@ -541,6 +654,25 @@ static void rtl_ax_ap_stop(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 static void rtl_ax_monitor_remove_interface(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
 {
 	struct rtl_ax_ap *radio = rtl_ax_monitor_radio(hw);
+	struct rtl_ax_ext_bss *bss = rtl_ax_extra_by_vif(radio, vif);
+
+	if (bss) {
+		int ret = rtl_ax_extra_role_remove(radio, bss);
+
+		if (ret) {
+			dev_err(&radio->pdev->dev, "extra BSS mbid=%u role remove failed: %d\n",
+				bss->mbid, ret);
+			/* mac80211 is dropping vif now. Keep the MBID/MACID and
+			 * partial role state so deferred cleanup can finish it. */
+			bss->vif = NULL;
+			bss->started = false;
+			bss->beacon_enabled = false;
+			wiphy_delayed_work_queue(hw->wiphy, &radio->cleanup_work, HZ);
+			return;
+		}
+		memset(bss, 0, sizeof(*bss));
+		return;
+	}
 
 	if (radio->sta_vif == vif) {
 		rtl_ax_client_release(radio);
@@ -586,8 +718,44 @@ static void rtl_ax_ap_changed(struct ieee80211_hw *hw, struct ieee80211_vif *vif
 	struct ieee80211_bss_conf *conf, u64 changed)
 {
 	struct rtl_ax_ap *radio = rtl_ax_monitor_radio(hw);
+	struct rtl_ax_ext_bss *bss = rtl_ax_extra_by_vif(radio, vif);
 	unsigned int ac;
 
+	if (bss) {
+		if (changed & BSS_CHANGED_ERP_SLOT) {
+			mutex_lock(&radio->command_mutex);
+			for (ac = 0; ac < IEEE80211_NUM_ACS; ac++)
+				if (radio->edca_valid & BIT(ac))
+					rtl_ax_edca_apply(radio, vif, ac);
+			mutex_unlock(&radio->command_mutex);
+		}
+		if (!bss->started)
+			return;
+		if (changed & BSS_CHANGED_BEACON) {
+			bss->role_result = rtl_ax_ap_template(hw, vif, conf);
+			if (bss->role_result)
+				dev_err(&radio->pdev->dev, "extra BSS mbid=%u beacon update failed: %d\n",
+					bss->mbid, bss->role_result);
+		}
+		if (changed & BSS_CHANGED_BEACON_ENABLED) {
+			unsigned long flags;
+			bool enable;
+			int ret;
+
+			spin_lock_irqsave(&radio->command_lock, flags);
+			enable = conf->enable_beacon && !radio->dfs.in_cac &&
+				!radio->dfs.detected && !radio->dfs.error;
+			bss->beacon_enabled = enable;
+			spin_unlock_irqrestore(&radio->command_lock, flags);
+			ret = rtl_ax_mbid_apply(radio, bss->mbid, enable);
+			if (ret) {
+				if (enable)
+					bss->beacon_enabled = false;
+				bss->role_result = ret;
+			}
+		}
+		return;
+	}
 	if (vif->type == NL80211_IFTYPE_STATION) {
 		rtl_ax_client_cfg_changed(hw, vif, changed);
 		if (radio->retired_stations[RTL_AX_CLIENT_MACID].pending) return;
@@ -840,8 +1008,9 @@ static int rtl_ax_station_release(struct rtl_ax_ap *radio, unsigned int macid)
 	if (radio->retired_stations[macid].client)
 		rtl_ax_client_cam(cam, macid, radio->retired_stations[macid].self,
 			radio->retired_stations[macid].peer, radio->retired_stations[macid].aid, false, false);
-	else rtl_ax_peer_cam(cam, macid, radio->retired_stations[macid].self,
-		radio->retired_stations[macid].peer, radio->retired_stations[macid].aid, false);
+	else rtl_ax_peer_cam_bss(cam, macid, radio->retired_stations[macid].self,
+		radio->retired_stations[macid].peer, radio->retired_stations[macid].aid, false,
+		radio->retired_stations[macid].bssid_idx);
 	ret = rtl_ax_command(radio, RTL_AX_H2C_DATA, 1, 6, 0, cam, sizeof(cam), true);
 	if (!ret) {
 		radio->ra_registered[macid] = false;
@@ -935,7 +1104,8 @@ static int rtl_ax_tx_ba_finish(struct rtl_ax_ap *radio, unsigned int macid, unsi
 	radio->tx_ba[macid].stopping &= ~BIT(tid);
 	radio->tx_ba[macid].flushing &= ~BIT(tid);
 	if (!flush)
-		ieee80211_stop_tx_ba_cb_irqsafe(radio->sta_vif ? radio->sta_vif : radio->ap_vif, radio->tx_ba[macid].address, tid);
+		ieee80211_stop_tx_ba_cb_irqsafe(rtl_ax_bss_vif(radio, radio->tx_ba[macid].bssid_idx),
+			radio->tx_ba[macid].address, tid);
 	rtl_ax_offload_ready(radio);
 	return 0;
 }
@@ -997,6 +1167,16 @@ static void rtl_ax_cleanup_work(struct wiphy *wiphy, struct wiphy_work *work)
 	for (i = 0; i < ARRAY_SIZE(radio->rx_ba); i++)
 		if (radio->rx_ba[i].deleting && rtl_ax_rx_ba_remove(radio, i))
 			retry = true;
+	for (i = 1; i < ARRAY_SIZE(radio->ext_bss); i++) {
+		struct rtl_ax_ext_bss *bss = &radio->ext_bss[i];
+
+		if (bss->vif || (!bss->role_stage && !bss->mbid))
+			continue;
+		if (rtl_ax_extra_role_remove(radio, bss))
+			retry = true;
+		else
+			memset(bss, 0, sizeof(*bss));
+	}
 	for (i = 1; i < ARRAY_SIZE(radio->retired_stations); i++)
 		if (radio->retired_stations[i].pending && rtl_ax_station_release(radio, i))
 			retry = true;
@@ -1022,6 +1202,7 @@ static int rtl_ax_station_remove(struct ieee80211_hw *hw, struct ieee80211_vif *
 	ether_addr_copy(radio->retired_stations[macid].peer, sta->addr);
 	radio->retired_stations[macid].aid = vif->type == NL80211_IFTYPE_STATION ? vif->cfg.aid : sta->aid;
 	radio->retired_stations[macid].client = vif->type == NL80211_IFTYPE_STATION;
+	radio->retired_stations[macid].bssid_idx = radio->tx_ba[macid].bssid_idx;
 	radio->peer_authorized[macid] = false;
 	rtl_ax_bfee_set_peer(radio, macid, (struct rtl_ax_bfee_params){});
 	rtl_ax_tx_peer_authorized(radio->tx, macid, false);
@@ -1098,10 +1279,13 @@ static int rtl_ax_station_add(struct ieee80211_hw *hw, struct ieee80211_vif *vif
 	struct rtl_ax_station *station = (void *)sta->drv_priv;
 	u8 unpause[32], command[4], cam[60];
 	bool client = vif->type == NL80211_IFTYPE_STATION;
-	unsigned int id = client ? RTL_AX_CLIENT_MACID : find_next_zero_bit(radio->station_ids, 128, 1);
+	struct rtl_ax_ext_bss *bss = rtl_ax_extra_by_vif(radio, vif);
+	unsigned int bssid_idx = bss ? bss->mbid : 0;
+	unsigned int id = client ? RTL_AX_CLIENT_MACID :
+		find_next_zero_bit(radio->station_ids, RTL_AX_BSS_MACID_BASE, 1);
 	int ret;
 
-	if (id == 128)
+	if (id >= RTL_AX_BSS_MACID_BASE)
 		return -ENOSPC;
 	if (client) {
 		ret = rtl_ax_client_prepare(radio, vif);
@@ -1123,8 +1307,9 @@ connected:
 	rtl_ax_rx_physts_reset(radio->rx, id);
 	memset(&radio->tx_ba[id], 0, sizeof(radio->tx_ba[id]));
 	ether_addr_copy(radio->tx_ba[id].address, sta->addr);
+	radio->tx_ba[id].bssid_idx = bssid_idx;
 	if (client) rtl_ax_client_cam(cam, id, vif->addr, sta->addr, vif->cfg.aid, true, true);
-	else rtl_ax_peer_cam(cam, id, vif->addr, sta->addr, 0, true);
+	else rtl_ax_peer_cam_bss(cam, id, vif->addr, sta->addr, 0, true, bssid_idx);
 	if (sta->deflink.he_cap.has_he) rtl_ax_store32(cam + 32, id | BIT(14));
 	ret = rtl_ax_command(radio, RTL_AX_H2C_DATA, 1, 6, 0, cam, sizeof(cam), true);
 	if (ret)
@@ -1144,7 +1329,7 @@ connected:
 		goto remove;
 	if (client) radio->sta_join = rtl_ax_ap_read32(command);
 	if (client) rtl_ax_client_cam(cam, id, vif->addr, sta->addr, vif->cfg.aid, true, true);
-	else rtl_ax_peer_cam(cam, id, vif->addr, sta->addr, sta->aid, true);
+	else rtl_ax_peer_cam_bss(cam, id, vif->addr, sta->addr, sta->aid, true, bssid_idx);
 	if (sta->deflink.he_cap.has_he) rtl_ax_store32(cam + 32, id | BIT(14));
 	ret = rtl_ax_command(radio, RTL_AX_H2C_DATA, 1, 6, 0, cam, sizeof(cam), true);
 	if (ret)
@@ -1472,12 +1657,12 @@ static void rtl_ax_monitor_tx(struct ieee80211_hw *hw,
 	struct rtl_ax_ap *radio = rtl_ax_monitor_radio(hw);
 	struct ieee80211_hdr *header = (void *)skb->data;
 	const struct ieee80211_tx_rate *selected = &IEEE80211_SKB_CB(skb)->control.rates[0];
+	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
 	unsigned int rate = radio->chip == RTL_AX_8852C ? 4 : 0;
 	unsigned int gi = 0, bandwidth = 0;
 	unsigned int macid = control->sta ? ((struct rtl_ax_station *)control->sta->drv_priv)->macid : 0;
 	bool encap = IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_HW_80211_ENCAP;
 	unsigned int aggregate = 0, density = 0;
-	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
 	bool injected_rate = info->control.flags & IEEE80211_TX_CTRL_RATE_INJECT;
 
 	/* mac80211 leaves rates unset with HAS_RATE_CONTROL. Management, group
@@ -1485,6 +1670,15 @@ static void rtl_ax_monitor_tx(struct ieee80211_hw *hw,
 	if (!injected_rate)
 		rate = rtl_ax_tx_basic_rate(radio, control->sta, info);
 
+	/* Group and unassociated management TX has no station MACID. Give an
+	 * additional BSS its self-role MACID instead of falling back to MACID 0
+	 * (the primary BSS). mac80211 records the originating vif in tx_info. */
+	if (!macid) {
+		struct rtl_ax_ext_bss *tx_bss = rtl_ax_extra_by_vif(radio, info->control.vif);
+
+		if (tx_bss)
+			macid = RTL_AX_BSS_MACID_BASE + tx_bss->mbid;
+	}
 	if (!macid && radio->sta_role) macid = RTL_AX_CLIENT_MACID;
 	if (skb->len >= (encap ? ETH_HLEN : ieee80211_is_back_req(header->frame_control) ? sizeof(struct ieee80211_bar) : 24) && skb->len <= 0x3fff &&
 	    (encap || ieee80211_is_mgmt(header->frame_control) || ieee80211_is_data(header->frame_control) ||
@@ -1510,8 +1704,8 @@ static void rtl_ax_monitor_tx(struct ieee80211_hw *hw,
 			aggregate = READ_ONCE(radio->tx_ba[macid].aggregation[tid]);
 			density = control->sta->deflink.ht_cap.ampdu_density;
 		}
-		if (!rtl_ax_tx_submit(radio->tx, hw, skb, rate, gi, bandwidth, macid, aggregate, density,
-		    READ_ONCE(radio->tx_ba[macid].short_wd)))
+		if (!rtl_ax_tx_submit(radio->tx, hw, skb, rate, gi, bandwidth, macid,
+		    aggregate, density, READ_ONCE(radio->tx_ba[macid].short_wd)))
 			return;
 	} else
 		radio->tx_unimplemented++;
@@ -1762,8 +1956,10 @@ static int rtl_ax_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	struct ieee80211_key_conf *key)
 {
 	struct rtl_ax_ap *radio = rtl_ax_monitor_radio(hw);
+	struct rtl_ax_ext_bss *bss = rtl_ax_extra_by_vif(radio, vif);
 	unsigned int macid = sta ? ((struct rtl_ax_station *)sta->drv_priv)->macid :
-		vif->type == NL80211_IFTYPE_STATION ? RTL_AX_CLIENT_MACID : 0;
+		vif->type == NL80211_IFTYPE_STATION ? RTL_AX_CLIENT_MACID :
+		bss ? bss->macid : 0;
 	unsigned int slot = key->flags & IEEE80211_KEY_FLAG_PAIRWISE ? key->keyidx : 2 + key->keyidx;
 	struct rtl_ax_security_role role = radio->security_roles[macid];
 	u8 cam[24], dctl[68];
@@ -1938,6 +2134,7 @@ static void rtl_ax_ra_update_work(struct wiphy *wiphy, struct wiphy_work *work)
 	if (!radio->ap_started && !radio->sta_associated) return;
 	for (id = 1; id < 128; id++) {
 		struct ieee80211_sta *sta;
+		struct ieee80211_vif *bss_vif;
 		u8 command[16], cmac[68] = {}, join[4];
 		struct rtl_ax_bfee_params bfee = {};
 		u32 rate, caps;
@@ -1946,8 +2143,9 @@ static void rtl_ax_ra_update_work(struct wiphy *wiphy, struct wiphy_work *work)
 		unsigned long flags;
 
 		if (!test_and_clear_bit(id, radio->ra_pending) || !radio->ra_registered[id]) continue;
+		bss_vif = rtl_ax_bss_vif(radio, radio->tx_ba[id].bssid_idx);
 		rcu_read_lock();
-		sta = ieee80211_find_sta_by_ifaddr(radio->hw, radio->tx_ba[id].address, radio->sta_vif ? radio->sta_vif->addr : radio->ap_vif->addr);
+		sta = bss_vif ? ieee80211_find_sta_by_ifaddr(radio->hw, radio->tx_ba[id].address, bss_vif->addr) : NULL;
 		configured = sta && rtl_ax_ra_peer(radio, sta, id, command, &rate, &caps, true);
 		if (configured)
 			bfee = rtl_ax_bfee_params(radio, sta);
@@ -1955,7 +2153,8 @@ static void rtl_ax_ra_update_work(struct wiphy *wiphy, struct wiphy_work *work)
 		if (configured)
 			rtl_ax_station_join(join, id, min_t(unsigned int, radio->channel.bandwidth,
 				sta->deflink.bandwidth), &sta->deflink.he_cap, (command[3] & 7) + 1,
-				radio->ap_vif && radio->ap_vif->type == NL80211_IFTYPE_MESH_POINT, radio->sta_vif != NULL);
+				bss_vif && bss_vif->type == NL80211_IFTYPE_MESH_POINT,
+				bss_vif && bss_vif->type == NL80211_IFTYPE_STATION);
 		if (he) {
 			rtl_ax_store32(cmac, id | 0x80);
 			rtl_ax_store32(cmac + 28, rtl_ax_he_padding(sta->deflink.he_cap.he_cap_elem.phy_cap_info,
@@ -2000,10 +2199,10 @@ static void rtl_ax_traffic_update(struct rtl_ax_ap *radio)
 {
 	u64 now_ns = ktime_get_ns();
 	u64 total = 0, peak = 0;
-	unsigned int id, best = 0, previous = radio->traffic_peer;
-	unsigned int peers = 0;
-	u32 ac[4];
-	bool was_wmm = radio->traffic_wmm.enabled;
+		unsigned int id, best = 0, previous = radio->traffic_peer;
+		unsigned int peers = 0;
+		u32 ac[4];
+		bool was_wmm = radio->traffic_wmm.enabled;
 	for (id = 1; id < 128; id++) {
 		struct rtl_ax_traffic_peer *p = &radio->traffic[id];
 		struct ieee80211_sta *sta;
@@ -2024,8 +2223,12 @@ static void rtl_ax_traffic_update(struct rtl_ax_ap *radio)
 			best = id;
 		}
 		p->rate = (feedback[5] & 3) << 7 | (feedback[4] & 127);
+		{
+		struct ieee80211_vif *bss_vif =
+			rtl_ax_bss_vif(radio, radio->tx_ba[id].bssid_idx);
 		rcu_read_lock();
-		sta = ieee80211_find_sta_by_ifaddr(radio->hw, radio->tx_ba[id].address, radio->ap_vif->addr);
+		sta = bss_vif ? ieee80211_find_sta_by_ifaddr(radio->hw,
+			radio->tx_ba[id].address, bss_vif->addr) : NULL;
 		if (sta) {
 			p->bandwidth = min_t(u8, radio->channel.bandwidth, sta->deflink.bandwidth);
 			p->nss = sta->deflink.smps_mode == IEEE80211_SMPS_STATIC ? 1 : sta->deflink.rx_nss;
@@ -2038,6 +2241,7 @@ static void rtl_ax_traffic_update(struct rtl_ax_ap *radio)
 				p->tx_kbits, p->rx_kbits, READ_ONCE(sta->max_amsdu_subframes)));
 		}
 		rcu_read_unlock();
+		}
 	}
 	rtl_ax_tx_ac_counters(radio->tx, ac);
 	rtl_ax_traffic_wmm_update(&radio->traffic_wmm, ac, now_ns);
@@ -2672,15 +2876,27 @@ static int rtl_ax_monitor_register(struct rtl_ax_ap *radio)
 		WLAN_CIPHER_SUITE_AES_CMAC, WLAN_CIPHER_SUITE_BIP_CMAC_256,
 		WLAN_CIPHER_SUITE_BIP_GMAC_128, WLAN_CIPHER_SUITE_BIP_GMAC_256,
 	};
-	static const struct ieee80211_iface_limit ap_limit = {
-		.max = 1, .types = BIT(NL80211_IFTYPE_AP) | BIT(NL80211_IFTYPE_STATION) | BIT(NL80211_IFTYPE_MESH_POINT),
+	/* cfg80211 rejects a non-radar combination whose max_interfaces is 1,
+	 * so keep the single STA/mesh type in the same combination as the APs.
+	 * The driver still rejects STA/mesh while an AP is present. */
+	static const struct ieee80211_iface_limit ap_limits[] = {
+		{ .max = RTL_AX_MAX_BSS, .types = BIT(NL80211_IFTYPE_AP) },
+		{ .max = 1, .types = BIT(NL80211_IFTYPE_STATION) | BIT(NL80211_IFTYPE_MESH_POINT) },
 	};
-	static const struct ieee80211_iface_combination dfs_combination = {
-		.limits = &ap_limit, .n_limits = 1, .max_interfaces = 1,
-		.num_different_channels = 1,
-		.radar_detect_widths = BIT(NL80211_CHAN_WIDTH_20_NOHT) | BIT(NL80211_CHAN_WIDTH_20) |
-			BIT(NL80211_CHAN_WIDTH_40) | BIT(NL80211_CHAN_WIDTH_80) | BIT(NL80211_CHAN_WIDTH_160),
-		.radar_detect_regions = BIT(NL80211_DFS_FCC) | BIT(NL80211_DFS_ETSI) | BIT(NL80211_DFS_JP),
+	static const struct ieee80211_iface_combination combinations[] = {
+		{
+			.limits = ap_limits, .n_limits = ARRAY_SIZE(ap_limits),
+			.max_interfaces = RTL_AX_MAX_BSS + 1, .num_different_channels = 1,
+		},
+	};
+	static const struct ieee80211_iface_combination dfs_combinations[] = {
+		{
+			.limits = ap_limits, .n_limits = ARRAY_SIZE(ap_limits),
+			.max_interfaces = RTL_AX_MAX_BSS + 1, .num_different_channels = 1,
+			.radar_detect_widths = BIT(NL80211_CHAN_WIDTH_20_NOHT) | BIT(NL80211_CHAN_WIDTH_20) |
+				BIT(NL80211_CHAN_WIDTH_40) | BIT(NL80211_CHAN_WIDTH_80) | BIT(NL80211_CHAN_WIDTH_160),
+			.radar_detect_regions = BIT(NL80211_DFS_FCC) | BIT(NL80211_DFS_ETSI) | BIT(NL80211_DFS_JP),
+		},
 	};
 	static const u16 rates[] = { 10, 20, 55, 110, 60, 90, 120, 180, 240, 360, 480, 540 };
 	/* Exact rtw_5ghz_a_channels entries; cfg80211 applies the country rules. */
@@ -2742,8 +2958,11 @@ static int rtl_ax_monitor_register(struct rtl_ax_ap *radio)
 	hw->wiphy->interface_modes = BIT(NL80211_IFTYPE_AP_VLAN) | BIT(NL80211_IFTYPE_MONITOR) | BIT(NL80211_IFTYPE_AP) |
 		BIT(NL80211_IFTYPE_MESH_POINT) | BIT(NL80211_IFTYPE_STATION);
 	if (radio->chip == RTL_AX_8852C) {
-		hw->wiphy->iface_combinations = &dfs_combination;
-		hw->wiphy->n_iface_combinations = 1;
+		hw->wiphy->iface_combinations = dfs_combinations;
+		hw->wiphy->n_iface_combinations = ARRAY_SIZE(dfs_combinations);
+	} else {
+		hw->wiphy->iface_combinations = combinations;
+		hw->wiphy->n_iface_combinations = ARRAY_SIZE(combinations);
 	}
 	hw->wiphy->available_antennas_rx = 3;
 	for (i = 0; i < channels; i++) {

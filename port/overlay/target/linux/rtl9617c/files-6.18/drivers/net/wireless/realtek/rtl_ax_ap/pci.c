@@ -97,6 +97,20 @@ MODULE_PARM_DESC(hw_rts_time, "Original hardware RTS time threshold in microseco
 MODULE_PARM_DESC(hw_rts_length, "Original hardware RTS length threshold in bytes");
 MODULE_PARM_DESC(dfs_region, "Original DFS region0=regulatory domain,1=FCC,2=MKK,3=ETSI,4=KCC");
 
+#define RTL_AX_MAX_BSS		8
+#define RTL_AX_BSS_MACID_BASE	120
+
+/* Additional same-radio AP BSS instances. MBID 0 remains the primary BSS. */
+struct rtl_ax_ext_bss {
+	struct ieee80211_vif *vif;
+	u8 mbid, macid, role_stage;
+	int role_result;
+	u8 role_cam[60];
+	bool started, beacon_enabled;
+	unsigned int interval, dtim;
+	u32 beacon_bytes, beacon_header[4];
+};
+
 struct rtl_ax_ap {
 	struct tyfza1_led led;
 	bool led_registered;
@@ -151,6 +165,7 @@ struct rtl_ax_ap {
 	bool monitor_started;
 	struct ieee80211_vif *ap_vif;
 	struct ieee80211_vif *sta_vif;
+	struct rtl_ax_ext_bss ext_bss[RTL_AX_MAX_BSS];
 	bool sta_role, sta_associated, sta_4addr;
 	u32 sta_join;
 	u8 sta_bssid[ETH_ALEN];
@@ -182,12 +197,13 @@ struct rtl_ax_ap {
 	int ap_result;
 	DECLARE_BITMAP(station_ids, 128);
 	DECLARE_BITMAP(preload_peers, 128);
-	struct { u8 self[6], peer[6]; u16 aid; bool pending, mesh, client; } retired_stations[128];
+	struct { u8 self[6], peer[6]; u16 aid; u8 bssid_idx; bool pending, mesh, client; } retired_stations[128];
 	struct {
 		u8 address[6], aggregation[IEEE80211_NUM_TIDS];
 		u16 stopping, flushing;
 		u8 short_wd_window;
 		bool short_wd;
+		u8 bssid_idx;
 	} tx_ba[128];
 	struct wiphy_delayed_work cleanup_work;
 	struct wiphy_delayed_work ra_work;
@@ -776,27 +792,42 @@ static int rtl_ax_rfk_notify_locked(struct rtl_ax_ap *radio)
 	return ret;
 }
 
-static int rtl_ax_beacon_update(struct rtl_ax_ap *radio, const u8 *frame,
-	unsigned int bytes, unsigned int tim, unsigned int rate)
+static int rtl_ax_beacon_update_bss(struct rtl_ax_ap *radio, const u8 *frame,
+	unsigned int bytes, unsigned int tim, unsigned int rate,
+	unsigned int mbid, unsigned int macid)
 {
+	struct rtl_ax_ext_bss *bss = mbid ? &radio->ext_bss[mbid] : NULL;
 	u8 *packet;
 	int ret;
 
+	if (mbid >= RTL_AX_MAX_BSS)
+		return -EINVAL;
 	if (bytes > 700 || tim < 24 || tim - 24 > 127)
 		return -E2BIG;
 	packet = kmalloc(bytes + 16, GFP_KERNEL);
 	if (!packet)
 		return -ENOMEM;
-	rtl_ax_beacon_header(packet, tim - 24, rate, beacon_tx_ant);
+	rtl_ax_beacon_header_bss(packet, tim - 24, rate, beacon_tx_ant, mbid, macid);
 	memcpy(packet + 16, frame, bytes);
 	ret = rtl_ax_command(radio, RTL_AX_H2C_LONG_DATA, 1, 5, 16,
 			     packet, bytes + 16, false);
 	if (!ret) {
-		radio->beacon_bytes = bytes;
-		memcpy(radio->beacon_header, packet, 16);
+		if (bss) {
+			bss->beacon_bytes = bytes;
+			memcpy(bss->beacon_header, packet, 16);
+		} else {
+			radio->beacon_bytes = bytes;
+			memcpy(radio->beacon_header, packet, 16);
+		}
 	}
 	kfree(packet);
 	return ret;
+}
+
+static int rtl_ax_beacon_update(struct rtl_ax_ap *radio, const u8 *frame,
+	unsigned int bytes, unsigned int tim, unsigned int rate)
+{
+	return rtl_ax_beacon_update_bss(radio, frame, bytes, tim, rate, 0, 0);
 }
 
 static int rtl_ax_port0_drop_mbid(void *ctx, unsigned int mbid)
@@ -876,6 +907,155 @@ stop:
 	dev_info(&radio->pdev->dev, "native AP self-role stage=%u result=%d receive_acks=%llu done_acks=%llu\n",
 		 radio->role_stage, ret, radio->receive_acks, radio->done_acks);
 	return ret;
+}
+
+static int rtl_ax_mbid_apply(struct rtl_ax_ap *radio, unsigned int mbid, bool enable)
+{
+	u8 packet[24] = {};
+	int ret;
+
+	if (!mbid || mbid >= RTL_AX_MAX_BSS)
+		return -EINVAL;
+	/* Vendor MAC_AX_PCFG_MBSSID_EN updates the P0MB enable and drop
+	 * registers, then sends a packet-drop H2C: selector 13 releases the
+	 * MBID drop, selector 8 puts it back. */
+	rtl_ax_update32(&radio->io, 0xc568, BIT(mbid), enable ? BIT(mbid) : 0);
+	rtl_ax_update32(&radio->io, 0xc63c, BIT(mbid), enable ? 0 : BIT(mbid));
+	rtl_ax_store32(packet, enable ? 13 : 8);
+	rtl_ax_store32(packet + 4, mbid);
+	ret = rtl_ax_command(radio, RTL_AX_H2C_CMD, 1, 9, 27,
+			     packet, sizeof(packet), false);
+	if (ret)
+		dev_err(&radio->pdev->dev, "extra BSS mbid=%u %s failed: %d\n",
+			mbid, enable ? "release" : "drop", ret);
+	return ret;
+}
+
+static int rtl_ax_extra_role_prepare(struct rtl_ax_ap *radio,
+	struct rtl_ax_ext_bss *bss, const u8 *address,
+	unsigned int interval, unsigned int dtim)
+{
+	u8 unpause[32], create[4], join[4];
+	unsigned int macid = bss->macid;
+	int ret;
+
+	if (!bss->mbid || bss->mbid >= RTL_AX_MAX_BSS ||
+	    macid <= bss->mbid || macid >= 128)
+		return -EINVAL;
+	rtl_ax_role_unpause(unpause, macid);
+	/* Vendor PHL assigns additional AP BSSes PHL_RTYPE_VAP, mapped to
+	 * MAC_AX_WIFI_ROLE_VAP (3), unlike the root AP role (2). */
+	rtl_ax_store32(create, macid | (1U << 8) | (3U << 13));
+	rtl_ax_store32(join, macid | 0x4f040100U |
+		       (unsigned int)(radio->chip == RTL_AX_8852C ? 3 : 1) << 14);
+	rtl_ax_role_cam_bss(bss->role_cam, macid, address, macid, bss->mbid);
+	bss->interval = interval;
+	bss->dtim = dtim;
+	if (bss->role_stage >= 4)
+		goto update_cam;
+	if (bss->role_stage >= 2)
+		goto update_join;
+	ret = rtl_ax_command_flags(radio, RTL_AX_H2C_CMD, 1, 9, 8,
+				   unpause, sizeof(unpause), true, false);
+	if (ret)
+		goto failed;
+	bss->role_stage = 1;
+	ret = rtl_ax_command(radio, RTL_AX_H2C_CMD, 1, 8, 4,
+			     create, sizeof(create), true);
+	if (ret)
+		goto failed;
+	bss->role_stage = 2;
+update_join:
+	ret = rtl_ax_command(radio, RTL_AX_H2C_CMD, 1, 8, 0,
+			     join, sizeof(join), true);
+	if (ret)
+		goto failed;
+	bss->role_stage = 3;
+update_cam:
+	ret = rtl_ax_command(radio, RTL_AX_H2C_DATA, 1, 6, 0,
+			     bss->role_cam, sizeof(bss->role_cam), true);
+	if (!ret) {
+		bss->role_stage = 4;
+		ret = rtl_ax_station_tables(radio, macid);
+	}
+	if (!ret) {
+		ret = rtl_ax_mbid_apply(radio, bss->mbid, false);
+	}
+	if (!ret) {
+		dev_info(&radio->pdev->dev, "extra AP BSS mbid=%u macid=%u role ready\n",
+			 bss->mbid, macid);
+	}
+failed:
+	bss->role_result = ret;
+	if (ret)
+		dev_err(&radio->pdev->dev, "extra AP BSS mbid=%u macid=%u role failed: %d\n",
+			bss->mbid, macid, ret);
+	return ret;
+}
+
+static int rtl_ax_extra_role_remove(struct rtl_ax_ap *radio,
+	struct rtl_ax_ext_bss *bss)
+{
+	u8 command[4], cam[60];
+	int ret;
+
+	ret = rtl_ax_mbid_apply(radio, bss->mbid, false);
+	if (ret)
+		return ret;
+	if (bss->role_stage < 2) {
+		bss->role_stage = 0;
+		return 0;
+	}
+	/* FWROLE_MAINTAIN: self_role=AP(1)<<8, upd_mode=REMOVE(1)<<10,
+	 * wifi_role=VAP(3)<<13. */
+	rtl_ax_store32(command, bss->macid | 0x6500);
+	ret = rtl_ax_command(radio, RTL_AX_H2C_CMD, 1, 8, 4,
+			     command, sizeof(command), true);
+	if (ret)
+		return ret;
+	memcpy(cam, bss->role_cam, sizeof(cam));
+	cam[8] &= ~1;
+	cam[52] &= ~1;
+	ret = rtl_ax_command(radio, RTL_AX_H2C_DATA, 1, 6, 0,
+			     cam, sizeof(cam), true);
+	if (!ret)
+		bss->role_stage = 0;
+	return ret;
+}
+
+static struct rtl_ax_ext_bss *rtl_ax_extra_by_vif(struct rtl_ax_ap *radio,
+	const struct ieee80211_vif *vif)
+{
+	unsigned int i;
+
+	if (!vif)
+		return NULL;
+	for (i = 1; i < RTL_AX_MAX_BSS; i++)
+		if (radio->ext_bss[i].vif == vif)
+			return &radio->ext_bss[i];
+	return NULL;
+}
+
+static bool rtl_ax_has_extra_bss(struct rtl_ax_ap *radio)
+{
+	unsigned int i;
+
+	for (i = 1; i < RTL_AX_MAX_BSS; i++)
+		if (radio->ext_bss[i].vif || radio->ext_bss[i].role_stage ||
+		    radio->ext_bss[i].mbid)
+			return true;
+	return false;
+}
+
+static struct ieee80211_vif *rtl_ax_bss_vif(struct rtl_ax_ap *radio,
+	unsigned int bssid_idx)
+{
+	if (radio->sta_vif)
+		return radio->sta_vif;
+	if (bssid_idx && bssid_idx < RTL_AX_MAX_BSS &&
+	    radio->ext_bss[bssid_idx].vif)
+		return radio->ext_bss[bssid_idx].vif;
+	return radio->ap_vif;
 }
 
 static int rtl_ax_mac_features(struct rtl_ax_ap *radio)
@@ -2730,9 +2910,13 @@ static ssize_t radio_port_show(struct device *dev,
 {
 	struct rtl_ax_ap *radio = dev_get_drvdata(dev);
 	unsigned int bytes, i, reg;
+	unsigned int mbid_ctrl = rtl_ax_read32(radio, 0xc568);
+	unsigned int bcn_space = rtl_ax_read32(radio, 0xc414);
 
-	bytes = sysfs_emit(buffer, "port0_ready=%u result=%d interval_TU=%u DTIM=%u MBID=7 timer_before=%u timer_after=%u timer_reads=%u\n",
-		radio->port0.ready, radio->port0.result, radio->port0.interval, radio->port0.dtim, radio->port0.timer_before,
+	bytes = sysfs_emit(buffer, "port0_ready=%u result=%d interval_TU=%u DTIM=%u MBID_MAX=%u MBID_EN=0x%04x MBID_CTRL=0x%08x SUBCN=%u timer_before=%u timer_after=%u timer_reads=%u\n",
+		radio->port0.ready, radio->port0.result, radio->port0.interval,
+		radio->port0.dtim, (mbid_ctrl >> 16) & 0xf, mbid_ctrl & 0xffff,
+		mbid_ctrl, (bcn_space >> 16) & 0xff, radio->port0.timer_before,
 		radio->port0.timer_after, radio->port0.timer_reads);
 	for (i = 0; i < ARRAY_SIZE(rtl_ax_port0_registers); i++) {
 		reg = rtl_ax_port0_registers[i];
